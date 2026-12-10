@@ -2,6 +2,8 @@
 """Opt-in physical P102-100 validation; never changes driver or PCI config."""
 import argparse
 import ctypes as C
+import csv
+import fcntl
 import hashlib
 import json
 import os
@@ -87,6 +89,14 @@ def snapshot(bs):
         for port in ports:
             cmd = subprocess.run(["lspci", "-D", "-vv", "-s", port], text=True,
                                  capture_output=True, timeout=5)
+            if "LnkCap:" not in cmd.stdout:
+                try:
+                    privileged = subprocess.run(["sudo", "-n", "lspci", "-D", "-vv", "-s", port],
+                                                text=True, capture_output=True, timeout=5)
+                    if privileged.returncode == 0:
+                        cmd = privileged
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
             pci[port] = {"rc": cmd.returncode, "stderr": cmd.stderr,
                          "lines": [x.strip() for x in cmd.stdout.splitlines()
                                    if re.search(r"LnkCap|LnkSta|LnkCtl2|Kernel driver", x)]}
@@ -186,14 +196,27 @@ class CUDA:
     def unload(self, mod):
         self.bind("cuModuleUnload", P)(mod)
 
-def smi():
+def smi(bs):
     for args in (["--query-gpu=pci.bus_id,name,driver_version,memory.total,memory.used,pcie.link.gen.current,pcie.link.width.current",
                   "--format=csv,noheader,nounits"],
                  ["--query-compute-apps=pid", "--format=csv,noheader,nounits"]):
+        health()
         r = subprocess.run(["nvidia-smi", *args], capture_output=True, text=True)
         emit("nvml", args=args, rc=r.returncode, stdout=r.stdout, stderr=r.stderr)
         if r.returncode:
             raise RuntimeError("nvidia-smi failed")
+        if args[0].startswith("--query-gpu"):
+            found = {}
+            for row in csv.reader(r.stdout.splitlines()):
+                if len(row) != 7:
+                    raise RuntimeError("unexpected NVML GPU query output")
+                found[bdf(row[0].strip())] = row
+            for s in bs:
+                if s not in found:
+                    raise RuntimeError("NVML did not enumerate " + s)
+                total = int(found[s][3].strip())
+                if not 9*1024 <= total <= 10*1024:
+                    raise RuntimeError(f"unexpected NVML VRAM size on {s}: {total} MiB")
         if args[0].startswith("--query-compute") and r.stdout.strip() not in ("", "No running processes found"):
             raise RuntimeError("compute clients present; stop workloads manually")
 
@@ -368,7 +391,7 @@ def nccl(bs):
 
 def worker(a):
     if a.worker == "nvml":
-        smi()
+        smi(a.bdf)
     elif a.worker == "single":
         single(a.bdf, a.expect_gen)
     elif a.worker == "peer":
@@ -382,7 +405,7 @@ def run_child(a, out, name, extra_env=None):
     check_driver(a.bdf, a.driver)
     env = dict(os.environ, CUDA_DEVICE_ORDER="PCI_BUS_ID")
     env.update(extra_env or {})
-    cmd = [sys.executable, str(SELF), "--worker", name, "--driver", a.driver]
+    cmd = [sys.executable, str(SELF), "--worker", name, "--driver", a.driver, "--ack-risk"]
     for s in a.bdf:
         cmd += ["--bdf", s]
     if a.expect_gen:
@@ -393,7 +416,7 @@ def run_child(a, out, name, extra_env=None):
                           else "-native" if name == "nccl" else "") + ".log")
     with log.open("w") as f:
         p = subprocess.Popen(cmd, stdout=f, stderr=subprocess.STDOUT,
-                             env=env, start_new_session=True)
+                             env=env, start_new_session=True, pass_fds=(a.lockfd,))
         try:
             rc = p.wait(timeout=a.timeout)
         except subprocess.TimeoutExpired:
@@ -425,6 +448,10 @@ def main():
     if len(set(a.bdf)) != len(a.bdf) or not 1 <= len(a.bdf) <= 3:
         p.error("select 1-3 distinct P102 BDFs")
     if a.worker:
+        if not a.ack_risk:
+            p.error("worker requires --ack-risk")
+        health()
+        check_driver(a.bdf, a.driver)
         return worker(a)
     if a.stage == "single" and len(a.bdf) != 1 or a.stage == "multi" and len(a.bdf) < 2:
         p.error("single needs one BDF; multi needs two or three")
@@ -438,8 +465,19 @@ def main():
         p.error("timeout must be 5-300 seconds")
     if a.stage != "snapshot" and (not a.ack_risk or not a.output):
         p.error("live probes require --ack-risk and a new --output directory")
-    if a.stage != "snapshot" and a.driver == "nvdriver" and not a.driver_commit:
-        p.error("record candidate source commit with --driver-commit")
+    if a.stage != "snapshot" and a.driver == "nvdriver" and not re.fullmatch(
+        r"[0-9a-fA-F]{40}", a.driver_commit or ""
+    ):
+        p.error("record full candidate source commit with --driver-commit")
+    lock = None
+    if a.stage != "snapshot":
+        lock = os.open(f"/tmp/nvdriver-p102-validation-{os.getuid()}.lock",
+                       os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise RuntimeError("another validation probe is still running; do not retry")
+        a.lockfd = lock
     health()
     initial = snapshot(a.bdf) if a.stage == "snapshot" else check_driver(a.bdf, a.driver)
     meta = {"uname": os.uname().release, "driver": a.driver,
@@ -475,11 +513,14 @@ def main():
         # Metadata only: do not open GPU nodes after a failure.
         try:
             (a.output / "after.json").write_text(json.dumps(
-                {"links": links(a.bdf), "kernel_log": kernel_log()}, indent=2))
+                {"links": links(a.bdf), "kernel_log": kernel_log(),
+                 "snapshot": snapshot(a.bdf) if rc in (0, 77) else None}, indent=2))
         except Exception as exc:
             emit("after_capture_failed", reason=str(exc))
         emit("result", status="PASS" if rc == 0 else "BLOCKED" if rc == 77 else "FAIL",
              output=str(a.output))
+        if lock is not None:
+            os.close(lock)
     return rc
 
 if __name__ == "__main__":
